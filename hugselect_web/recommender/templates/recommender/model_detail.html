@@ -269,13 +269,23 @@
                     <h2>Why recommended?</h2>
 
                     {% if search_context.explanation %}
+                        <p>Constraint labels describe the stored metadata used in this search.</p>
                         {% for feature_group in search_context.explanation.per_feature %}
                             {% for match in feature_group.matches %}
                                 <p>
                                     <strong>{{ match.feature_key }}:</strong>
                                     {{ match.user_value }}
 
-                                    {% if match.matched %}
+                                    {% if match.constraint_kind == "hard_positive" or match.constraint_kind == "hard_negative" %}
+                                        <span>({{ match.moscow_priority }})</span>
+                                        {% if match.evidence_status == "missing_evidence" %}
+                                            <span class="match-status">Unknown evidence</span>
+                                        {% elif match.passed %}
+                                            <span class="match-status match-status--matched">Supported</span>
+                                        {% else %}
+                                            <span class="match-status match-status--not-matched">Contradicted</span>
+                                        {% endif %}
+                                    {% elif match.matched %}
                                         <span class="match-status match-status--matched">
                                             Matched
                                         </span>

@@ -1,8 +1,10 @@
+import json
 import os
 import re
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -16,12 +18,17 @@ DISPLAY_RESULT_LIMIT = 10
 AVAILABILITY_CANDIDATE_LIMIT = 30
 AVAILABILITY_HTTP_TIMEOUT_SECONDS = 3.0
 AVAILABILITY_MAX_WORKERS = 5
-BASE_MODEL_FAMILY_PATTERNS = {
-    "llama": "*llama*",
-    "mistral": "*mistral*",
-    "qwen": "*qwen*",
-    "gemma": "*gemma*",
+_DEFAULT_BASE_MODEL_FAMILIES = {
+    "llama": ("Llama", "*llama*"),
+    "mistral": ("Mistral", "*mistral*"),
+    "qwen": ("Qwen", "*qwen*"),
+    "gemma": ("Gemma", "*gemma*"),
 }
+_EXTRA_FAMILY_CONFIG = "HUGSELECT_EXTRA_BASE_MODEL_FAMILIES"
+_FAMILY_KEY = re.compile(r"[a-z][a-z0-9-]{0,39}")
+_FAMILY_LINEAGE_PATTERN = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}\*?"
+)
 
 EXPLICIT_REQUIREMENT_FEATURE_GROUPS = (
     (
@@ -156,6 +163,16 @@ def parse_explicit_requirements(
         if priority not in EXPLICIT_REQUIREMENT_PRIORITY_LABELS:
             raise ValueError(
                 f"Requirement {row_number} has an unsupported priority."
+            )
+        if feature_key == "gated" and value.casefold() not in {
+            "true", "yes", "1", "y", "false", "no", "0", "n", "manual", "auto",
+        }:
+            raise ValueError(
+                f"Requirement {row_number} must set Gated to true, false, manual, or auto."
+            )
+        if feature_key == "last_modified_year" and not re.fullmatch(r"(?:19|20)[0-9]{2}", value):
+            raise ValueError(
+                f"Requirement {row_number} must specify a four-digit year from 1900 to 2099."
             )
 
         canonical_key = (
@@ -375,6 +392,62 @@ def select_available_results(
     return selected_results, summary
 
 
+@lru_cache(maxsize=8)
+def _parse_base_model_families(raw_config):
+    """Validate extra operator-defined scopes and preserve the released defaults."""
+    families = dict(_DEFAULT_BASE_MODEL_FAMILIES)
+    if not raw_config.strip():
+        return families
+
+    def unique_entries(pairs):
+        entries = dict(pairs)
+        if len(entries) != len(pairs):
+            raise ValueError(f"{_EXTRA_FAMILY_CONFIG} contains duplicate keys.")
+        return entries
+
+    try:
+        configured = json.loads(raw_config, object_pairs_hook=unique_entries)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{_EXTRA_FAMILY_CONFIG} must be a JSON object.") from exc
+    if not isinstance(configured, dict):
+        raise ValueError(f"{_EXTRA_FAMILY_CONFIG} must be a JSON object.")
+
+    for key, entry in configured.items():
+        if not _FAMILY_KEY.fullmatch(key) or key in families:
+            raise ValueError(
+                f"{_EXTRA_FAMILY_CONFIG} requires unique lowercase keys "
+                "that do not override the built-in scopes."
+            )
+        if not isinstance(entry, dict) or entry.keys() != {"label", "pattern"}:
+            raise ValueError(
+                f"{_EXTRA_FAMILY_CONFIG} requires a label and pattern per scope."
+            )
+        label, pattern = entry["label"], entry["pattern"]
+        if not isinstance(label, str) or not 1 <= len(label.strip()) <= 60:
+            raise ValueError(f"{_EXTRA_FAMILY_CONFIG} has an invalid label.")
+        if not isinstance(pattern, str) or not _FAMILY_LINEAGE_PATTERN.fullmatch(pattern):
+            raise ValueError(
+                f"{_EXTRA_FAMILY_CONFIG} patterns must use owner/model "
+                "with an optional trailing asterisk."
+            )
+        families[key] = (label.strip(), pattern)
+
+    return families
+
+
+def _base_model_families():
+    return _parse_base_model_families(os.getenv(_EXTRA_FAMILY_CONFIG, ""))
+
+
+def base_model_family_options():
+    """Render labels from the same registry that validates search scopes."""
+    return [(key, label) for key, (label, _) in _base_model_families().items()]
+
+
+def base_model_family_label(family_key):
+    return _base_model_families().get(family_key, (None, None))[0]
+
+
 def normalize_base_model_family(base_model_family):
     """Return a supported normalized family key, or None."""
 
@@ -382,7 +455,7 @@ def normalize_base_model_family(base_model_family):
         base_model_family or ""
     ).strip().casefold()
 
-    if normalized_family in BASE_MODEL_FAMILY_PATTERNS:
+    if normalized_family in _base_model_families():
         return normalized_family
 
     return None
@@ -402,9 +475,7 @@ def _base_model_family_filter(
     if normalized_family is None:
         return None
 
-    pattern = BASE_MODEL_FAMILY_PATTERNS[
-        normalized_family
-    ]
+    _, pattern = _base_model_families()[normalized_family]
 
     return {
         "wildcard": {
@@ -436,6 +507,8 @@ def clean_results(response, limit=10):
             or src.get("model_id")
             or hit.get("_id")
         )
+        explanation = hit.get("match_explanation")
+        hard_checks = (explanation or {}).get("hard_filters", [])
 
         results.append({
             "model_id": model_id,
@@ -453,7 +526,10 @@ def clean_results(response, limit=10):
             "downloads_last_30_days": metadata.get("downloads_last_30_days"),
             "likes": metadata.get("likes"),
             "score": hit.get("display_score", hit.get("_score")),
-            "match_explanation": hit.get("match_explanation"),
+            "match_explanation": explanation,
+            "has_unknown_hard_evidence": any(
+                check.get("evidence_status") == "missing_evidence" for check in hard_checks
+            ),
             "moscow_requirements": hit.get("moscow_requirements"),
             "explicit_requirements": hit.get("explicit_requirements"),
             "url": f"https://huggingface.co/{model_id}" if model_id else None,
@@ -600,6 +676,10 @@ def build_model_graph(model):
         "edges": edges,
     }
 
+def provider_text_logging_enabled():
+    return os.getenv("HUGSELECT_LOG_PROVIDER_TEXT") == "1"
+
+
 def _extract_feature_bundle(
     user_text,
     llm_provider="gemini",
@@ -645,31 +725,22 @@ def _extract_feature_bundle(
     else:
         raise ValueError("Unsupported feature-extraction provider.")
 
-    log_dir = CRITERIA_DIR / "logs" / "django_feature_search"
-    log_dir.mkdir(parents=True, exist_ok=True)
-
-    Elogger = LoggingLLMClient(
-        llm_client=llm_client,
-        save_dir=str(log_dir),
-        print_output=False,
-        save_file=f"{log_prefix}essential.json",
-    )
-    Plogger = LoggingLLMClient(
-        llm_client=llm_client,
-        save_dir=str(log_dir),
-        print_output=False,
-        save_file=f"{log_prefix}preference.json",
-    )
-    Qlogger = LoggingLLMClient(
-        llm_client=llm_client,
-        save_dir=str(log_dir),
-        print_output=False,
-        save_file=f"{log_prefix}quality.json",
-    )
+    provider_clients = [llm_client] * 3
+    if provider_text_logging_enabled():
+        log_dir = CRITERIA_DIR / "logs" / "django_feature_search"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        provider_clients = [
+            LoggingLLMClient(
+                llm_client=llm_client, save_dir=str(log_dir), print_output=False,
+                save_file=f"{log_prefix}{stage}.json",
+            )
+            for stage in ("essential", "preference", "quality")
+        ]
+    essential_client, preference_client, quality_client = provider_clients
 
     try:
-        Efeatures = EssentialFeaturesExtractor(Elogger).extract(user_text)
-        Pfeatures = PreferenceFeaturesExtractor(Plogger).extract(user_text)
+        Efeatures = EssentialFeaturesExtractor(essential_client).extract(user_text)
+        Pfeatures = PreferenceFeaturesExtractor(preference_client).extract(user_text)
     except Exception as exc:
         if llm_provider == "gemini" and _is_gemini_quota_error(exc):
             raise GeminiQuotaExhaustedError(
@@ -678,7 +749,7 @@ def _extract_feature_bundle(
         raise
 
     try:
-        Qfeatures = QualityFeaturesExtractor(Qlogger).extract(user_text)
+        Qfeatures = QualityFeaturesExtractor(quality_client).extract(user_text)
     except Exception as exc:
         if llm_provider == "gemini" and _is_gemini_quota_error(exc):
             raise GeminiQuotaExhaustedError(
@@ -820,6 +891,7 @@ def search_models_feature_based(
             prebuilt_groups,
             explicit_requirements,
         )
+    prebuilt_groups = builder.review_extracted_requirements(prebuilt_groups, user_text)
     precompute_seconds = time.perf_counter() - precompute_start
 
     search_start = time.perf_counter()

@@ -4134,6 +4134,7 @@ class MoscowFeatureSearchTests(SimpleTestCase):
         }
         mock_builder = mock_make_builder.return_value
         mock_builder.precompute_feature_group_cache.return_value = []
+        mock_builder.review_extracted_requirements.return_value = []
         mock_builder.search.return_value = (
             {"hits": {"hits": [infeasible_hit, feasible_hit]}},
             {},
@@ -4193,6 +4194,7 @@ class MoscowFeatureSearchTests(SimpleTestCase):
         mock_builder.apply_explicit_requirements.return_value = (
             merged_groups
         )
+        mock_builder.review_extracted_requirements.return_value = merged_groups
         mock_builder.search.return_value = (
             {"hits": {"hits": []}},
             {},
@@ -4208,6 +4210,9 @@ class MoscowFeatureSearchTests(SimpleTestCase):
         mock_builder.apply_explicit_requirements.assert_called_once_with(
             extracted_groups,
             explicit_requirements,
+        )
+        mock_builder.review_extracted_requirements.assert_called_once_with(
+            merged_groups, "English model",
         )
         mock_builder.search.assert_called_once_with(
             es_client=mock_es,
@@ -4362,6 +4367,7 @@ class FeatureSearchFamilyFilterTests(SimpleTestCase):
 
         mock_builder = mock_make_builder.return_value
         mock_builder.precompute_feature_group_cache.return_value = []
+        mock_builder.review_extracted_requirements.return_value = []
         mock_builder.search.return_value = (
             {"hits": {"hits": []}},
             {},
@@ -4409,6 +4415,7 @@ class FeatureSearchFamilyFilterTests(SimpleTestCase):
         mock_es.indices.exists.return_value = True
         mock_builder = mock_make_builder.return_value
         mock_builder.precompute_feature_group_cache.return_value = []
+        mock_builder.review_extracted_requirements.return_value = []
         mock_builder.search.return_value = (
             {"hits": {"hits": []}},
             {},

@@ -100,9 +100,12 @@
         {% endif %}
 
         {% if error %}
-            <div class="error">
+            <div class="error" role="alert">
                 <strong>Error:</strong> {{ error }}
             </div>
+            {% if query %}
+                <a class="model-link" href="{% url 'search' %}?revise=1">Revise search</a>
+            {% endif %}
         {% endif %}
 
         {% if search_mode %}
@@ -113,14 +116,14 @@
                         · OpenAI fallback
                     {% endif %}
                 {% elif search_mode == "basic-fallback" %}
-                    Basic fallback search
+                    Basic fallback search · Structured constraints were not evaluated
                 {% endif %}
             </div>
         {% endif %}
 
         <div class="search-mode">
             {% if search_scope == "family" and base_model_family %}
-                Base-model family: {{ base_model_family|title }}
+                Base-model family: {{ base_model_family_label }}
             {% else %}
                 All models
             {% endif %}
@@ -402,7 +405,7 @@
                     rule, or broadening the query.
                 </p>
 
-                <a class="model-link empty-state__action" href="{% url 'search' %}">
+                <a class="model-link empty-state__action" href="{% url 'search' %}?revise=1">
                     Adjust search
                 </a>
             </section>

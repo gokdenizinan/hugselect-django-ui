@@ -1,80 +1,8 @@
-# Ignore ALL dataset files
-*.csv
-*.json
-*.numbers
-*.xlsx
-*.zip
-*.pdf
-*.tar.gz
-
-# Ignore data folders (common setup)
-data/raw/
-data/processed/
-
-# Allow ONLY important datasets
-!ignore_test.json
-!data/keep_this.json
-!data/small_sample.csv
-
-# (Optional) allow a whole folder of safe files
-!data/samples/
-
-# Ignore system / temp files
-*.log
-*.tmp
-.DS_Store
-Thumbs.db
-
-# Python (if you're using it)
-__pycache__/
-*.pyc
-
-# VS / IDE files
-.vs/
-.vscode/
-
-# Python
-.venv/
-
-# Secrets
 .env
-*.key
-secrets.json
-
-# HugSelect local dataset
-HF-Models-T7/
-HF-Models-T7-U/
-*.zip
-__MACOSX/
-
-# Elasticsearch local/generated
-elasticsearch-*/
-data/
+*.sqlite3
+__pycache__/
+.venv/
+.coverage
 logs/
-
-# Generated outputs
-8-CRITERIA_SELECTION/experiments/
-8-CRITERIA_SELECTION/user_intent/
-11-RECOMMENDATION_EVALUATION/OUTPUT_ZZZZ_VVVVV.json
-11-RECOMMENDATION_EVALUATION/OUTPUT_F.json
-
-# OS/editor
-.idea/HF-Models-T7
-HF-Models-T7
-HF-Models-T7-U
-db.sqlite3
-hugselect_web/db.sqlite3
-hugselect_web/staticfiles/
-
-# Local LLM/test logs
-8-CRITERIA_SELECTION/logs/
-
-# Local LLM/test logs and caches
-8-CRITERIA_SELECTION/logs/
-8-CRITERIA_SELECTION/synonym_cache.json
-
-# Keep the compact SoftwareX reproducibility package under version control.
-!evaluation/
-!evaluation/softwarex_v1/
-!evaluation/softwarex_v1/*.json
-!evaluation/softwarex_v1/**/*.json
+staticfiles/
+synonym_cache.json

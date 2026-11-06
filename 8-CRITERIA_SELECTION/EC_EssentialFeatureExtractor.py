@@ -1,6 +1,6 @@
 
 import json
-from E_utils import parse_llm_json_flex  # adjust import
+from E_utils import parse_llm_json_object
 from EA_Features import EssentialFeatures
 from EB_LLM_Client import LLMClient, LLMResponse, LoggingLLMClient
 from EA_Features import (CategoricalFeature, NumericFeature, BoolFeature, RecencyFeature)
@@ -36,13 +36,19 @@ class EssentialFeaturesExtractor:
     - priority: one of "must", "strong_prefer", "prefer", "avoid", or null
 
     INTERPRETATION RULES:
-    - Only encode preferences that are explicitly stated or very strongly implied.
+    - Only encode preferences that are stated. Leave unspecified fields null.
     - Do NOT guess or invent preferences that are not supported by the user message.
     - "objective" is only a concrete capability that is not already represented by
       "task". Do NOT put recency, gating, licensing, popularity, community adoption,
       or other metadata/preferences in "objective".
     - Do NOT copy several unrelated parts of the message into one feature. Each
       requirement belongs only in its corresponding field; otherwise use null.
+    - Return a canonical Hugging Face task tag for an identifiable primary task.
+      If the application context does not identify a task, leave task null.
+    - Use model_name only for a repository identifier or model name the user actually named.
+      A library name is not a model name.
+    - Task aliases are descriptive alternatives to the primary task. Never mark
+      task aliases as mandatory independently of the primary task.
     - If there is no information for a top-level field, set that field to null (not an empty object).
     - For each CategoricalFeature, "include" and "exclude" MUST always be present as lists (possibly empty).
     - Use "priority" to indicate how important the preference seems for the user:
@@ -52,12 +58,13 @@ class EssentialFeaturesExtractor:
     - "avoid": user explicitly dislikes or rejects something
     - null: when importance is unclear
     - Use "must" only for requirements stated as required/mandatory/only, or for
-      the model's unambiguous core task. Descriptive wording alone is not "must".
+      the model's unambiguous core task. Apply each priority only to the
+      requirement it modifies. Context and descriptive adjectives are preferences.
 
     OUTPUT REQUIREMENTS:
     - Return ONLY valid, minifiable JSON.
     - Do NOT include any extra keys, comments, natural language, or Markdown.
-    - All six top-level fields (task, domain, model_name, author, objective, task_aliases, domain_aliases) MUST be present.
+    - All seven top-level fields (task, domain, model_name, author, objective, task_aliases, domain_aliases) MUST be present.
     - Fields with no information MUST be null at the top level.
     - CategoricalFeature.include and CategoricalFeature.exclude MUST always exist as lists (even if empty).
     - CategoricalFeature.priority MUST be one of the allowed values or null.
@@ -76,7 +83,7 @@ class EssentialFeaturesExtractor:
         "priority": "strong_prefer"
     }},
     "model_name": {{
-        "include" ["Llama-3.2-1B"],
+        "include": ["Llama-3.2-1B"],
         "exclude": [],
         "priority": "strong_prefer"
     }}
@@ -99,14 +106,7 @@ class EssentialFeaturesExtractor:
         llm_result = self.llm.generate(prompt)
         raw_text = get_llm_text(llm_result)
 
-        # 🔹 Use the flexible parser instead of raw json.loads
-        try:
-            data = parse_llm_json_flex(raw_text)
-        except ValueError as e:
-            print("---- RAW LLM OUTPUT ----")
-            print(raw_text)
-            print("------------------------")
-            raise ValueError(f"Couldn't parse JSON: {data}")
+        data = parse_llm_json_object(raw_text)
         
         return EssentialFeatures(
             task=to_categorical_feat(data.get("task")),

@@ -46,6 +46,20 @@ def parse_llm_json_flex(text: str) -> Dict[str, Any]:
     snippet = s[:300].replace("\n", "\\n")
     raise ValueError(f"Could not parse JSON from LLM output. Snippet: {snippet}")
 
+
+def parse_llm_json_object(text: str) -> Dict[str, Any]:
+    """Parse a provider object without including response text in errors."""
+    message = "The provider did not return a valid JSON object."
+    if not isinstance(text, str):
+        raise ValueError(message)
+    try:
+        value = parse_llm_json_flex(text)
+    except ValueError:
+        raise ValueError(message) from None
+    if not isinstance(value, dict):
+        raise ValueError(message)
+    return value
+
 import json
 import os
 

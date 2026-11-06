@@ -11,6 +11,35 @@ import json
 import hashlib
 from threading import RLock
 
+from EE_Intent_Review import (
+    contains_phrase,
+    declared_priority,
+    mandatory_translation_direction,
+    normalized_phrase,
+    request_clauses,
+    required_named_licenses,
+    value_forms,
+)
+
+
+class HardRequirementConflict(ValueError):
+    """A represented hard requirement is also prohibited."""
+
+
+class RequirementClarification(HardRequirementConflict):
+    """The user needs to confirm a requirement before search."""
+
+
+_CONTEXT_FIELDS = {"domain", "domain_alias", "objective", "task_alias"}
+_GENERIC_METADATA_PHRASES = {"license", "licence", "language", "library", "software library"}
+_METADATA_TAG = re.compile(r"^(?:license|licence|language|library)\s*:", re.I)
+
+
+_UNKNOWN_LICENSE_VALUES = {
+    "", "unknown", "none", "null", "n/a", "other",
+    "no-info", "no info", "not-specified", "not specified",
+}
+
 
 # ----------------------------
 # Synonym / grams cache helpers
@@ -1221,7 +1250,6 @@ class ESQueryBuilderAdaptive:
             ("datasets", "datasets_field"),
             ("language", "language_field"),
             ("metrics", "metrics_field"),
-            ("gated", "gated_field"),
         ]:
             pref = getattr(getattr(features, "preferences", None), key, None)
             if pref and (getattr(pref, "include", None) or getattr(pref, "exclude", None)):
@@ -1231,9 +1259,35 @@ class ESQueryBuilderAdaptive:
                     pref=pref,
                     base_weight=self.feature_weight_groups["preference"].get(key, 1.0),
                 )
+                if key == "license_name" and fg.priority == "must" and fg.exclude and fg.fields:
+                    groups.append(self._make_direct_group(
+                        feature_key=key,
+                        include=[],
+                        exclude=fg.exclude,
+                        fields=fg.fields,
+                        priority="avoid",
+                        base_weight=fg.base_weight,
+                    ))
+                    fg = replace(fg, exclude=[])
                 if fg.include or fg.exclude:
                     if fg.fields:
                         groups.append(fg)
+
+        gated_pref = getattr(getattr(features, "preferences", None), "gated", None)
+        gate_value = getattr(gated_pref, "value", None)
+        gate_fields = self._fields("gated_field")
+        if gate_value is not None and gate_fields:
+            gate_priority = self._safe_pref_priority(gated_pref)
+            # The extractor encodes the desired state, including for "avoid gated".
+            if gate_priority == "avoid":
+                gate_priority = "must"
+            groups.append(self._make_direct_group(
+                feature_key="gated",
+                include=[gate_value],
+                fields=gate_fields,
+                priority=gate_priority,
+                base_weight=self.feature_weight_groups["preference"].get("gated", 1.0),
+            ))
 
         last_modified_pref = self._extract_last_modified_pref(features)
         if last_modified_pref and getattr(last_modified_pref, "include", None):
@@ -1428,6 +1482,155 @@ class ESQueryBuilderAdaptive:
         )
         return merged_groups
 
+    def review_extracted_requirements(
+        self, groups: List[FeatureGroup], user_text: str,
+    ) -> List[FeatureGroup]:
+        """Check automatic priorities after the user's explicit rows are applied."""
+        clauses = request_clauses(user_text)
+        explicit_task = any(
+            fg.feature_key == "task" and fg.include
+            and fg.explicit_priority in {"must", "should", "could"}
+            for fg in groups
+        )
+        if explicit_task:
+            groups = [
+                fg for fg in groups
+                if fg.feature_key not in {"task", "task_alias"}
+                or fg.explicit_priority is not None
+                or self._group_moscow_semantics(fg)["kind"] == "hard_negative"
+            ]
+        task_values = {
+            form
+            for fg in groups if fg.feature_key == "task"
+            for value in fg.include
+            for form in value_forms(value, "task")
+        }
+        has_primary_task = explicit_task
+        has_automatic_task = False
+        for fg in groups:
+            if fg.feature_key != "task" or not fg.include or fg.explicit_priority is not None:
+                continue
+            kind = self._group_moscow_semantics(fg)["kind"]
+            if kind == "hard_negative":
+                continue
+            has_automatic_task = True
+            grounded = all(
+                any(contains_phrase(clause, form)
+                    for clause in clauses for form in value_forms(value, "task"))
+                for value in fg.include
+            )
+            if kind == "hard_positive" and not grounded:
+                raise RequirementClarification(
+                    "Please confirm the primary task. Choose a Task in the explicit requirements before searching."
+                )
+            has_primary_task = has_primary_task or grounded
+
+        contextual_hard = [
+            fg for fg in groups
+            if fg.explicit_priority is None and fg.feature_key in _CONTEXT_FIELDS
+            and self._is_hard_group(fg)
+        ]
+        only_context = groups and all(
+            fg.explicit_priority is None and fg.feature_key in _CONTEXT_FIELDS | {"functional"}
+            for fg in groups
+        )
+        if (has_automatic_task or contextual_hard or only_context) and not has_primary_task:
+            raise RequirementClarification(
+                "What should the model do? Choose a Task in the explicit requirements, such as text classification."
+            )
+
+        if "translation" in task_values and mandatory_translation_direction(clauses):
+            has_explicit_direction = any(
+                fg.explicit_priority == "must"
+                and fg.feature_key in {"functional", "objective"}
+                and any("translat" in normalized_phrase(value) for value in fg.include)
+                for fg in groups
+            )
+            if not has_explicit_direction:
+                raise RequirementClarification(
+                    "Language labels alone cannot verify translation direction. Add the direction as an explicit functional requirement and check the repository evidence."
+                )
+
+        reviewed = []
+        for fg in groups:
+            if fg.explicit_priority is not None:
+                reviewed.append(fg)
+                continue
+            if fg.feature_key == "functional":
+                fg = self._without_inferred_metadata(fg)
+                if not fg.include:
+                    continue
+            if self._group_moscow_semantics(fg)["kind"] == "hard_positive":
+                forms = [value_forms(value, fg.feature_key) for value in fg.include]
+                priorities = [declared_priority(clauses, variants) for variants in forms]
+                if fg.feature_key in {"language", "license_name", "library_name"}:
+                    if priorities and all(priority == "prefer" for priority in priorities):
+                        fg = replace(fg, priority="strong_prefer")
+                elif fg.feature_key in {"datasets", "metrics"} and priorities:
+                    grounded = [
+                        value for value, variants, priority in zip(fg.include, forms, priorities)
+                        if priority == "must" and not variants & task_values
+                    ]
+                    weak = [value for value in fg.include if value not in grounded]
+                    if weak:
+                        reviewed.append(replace(fg, include=weak, priority="prefer"))
+                    if not grounded:
+                        continue
+                    fg = replace(fg, include=grounded)
+            reviewed.append(fg)
+
+        hard_licenses = {
+            form
+            for fg in reviewed if fg.feature_key == "license_name" and self._is_hard_group(fg)
+            for value in fg.include + fg.exclude
+            for form in value_forms(value, "license_name")
+        }
+        if required_named_licenses(clauses) - hard_licenses:
+            raise RequirementClarification(
+                "Please confirm the required or excluded license in the explicit requirements before searching."
+            )
+
+        hard_values = {
+            form
+            for fg in reviewed if fg.feature_key not in _CONTEXT_FIELDS and self._is_hard_group(fg)
+            for value in fg.include + fg.exclude
+            for form in value_forms(value, fg.feature_key)
+        }
+        result = []
+        for fg in reviewed:
+            if fg in contextual_hard:
+                for value in fg.include + fg.exclude:
+                    forms = value_forms(value, "license_name")
+                    if not forms & hard_values and declared_priority(clauses, forms) == "must":
+                        raise RequirementClarification(
+                            "A mandatory capability or domain needs confirmation. Add it as an explicit requirement so the search can check its evidence."
+                        )
+                if self._group_moscow_semantics(fg)["kind"] == "hard_negative":
+                    continue
+                fg = replace(fg, priority="prefer", exclude=[])
+            result.append(fg)
+        return result
+
+    def _without_inferred_metadata(self, fg: FeatureGroup) -> FeatureGroup:
+        include = [
+            value for value in fg.include
+            if normalized_phrase(value) not in _GENERIC_METADATA_PHRASES
+            and not _METADATA_TAG.match(str(value))
+        ]
+        return replace(
+            fg,
+            include=include,
+            grams_by_value={
+                value: [item for item in fg.grams_by_value.get(value, []) if not _METADATA_TAG.match(item)]
+                for value in include
+            },
+            syn_by_value={
+                value: [(item, confidence) for item, confidence in fg.syn_by_value.get(value, [])
+                        if not _METADATA_TAG.match(item)]
+                for value in include
+            },
+        )
+
     def _prepare_group_expansions(
         self,
         *,
@@ -1616,6 +1819,26 @@ class ESQueryBuilderAdaptive:
             return True
         return False
 
+    def _hard_exact_terms(
+        self, fg: FeatureGroup, user_value: Any,
+    ) -> Optional[Tuple[str, Tuple[str, ...]]]:
+        if fg.feature_key == "task":
+            task = re.sub(r"[\s_]+", "-", str(user_value).strip().casefold())
+            aliases = {
+                "asr": "automatic-speech-recognition",
+                "tts": "text-to-speech",
+            }
+            return fg.fields[0], (aliases.get(task, task),)
+        if fg.feature_key == "gated":
+            gate = _as_boolish_string(user_value)
+            if gate == "true":
+                return fg.fields[0], ("true", "manual", "auto")
+            if gate == "false":
+                return fg.fields[0], ("false",)
+            gate_mode = str(user_value).strip().casefold()
+            return fg.fields[0], (gate_mode,) if gate_mode in {"auto", "manual"} else ()
+        return None
+
     def _hard_value_clause(
         self,
         fg: FeatureGroup,
@@ -1625,6 +1848,22 @@ class ESQueryBuilderAdaptive:
             return self._last_modified_filter_clause(fg)
         if self._is_quality_feature(fg.feature_key):
             return self._quality_threshold_filter(fg)
+
+        if fg.feature_key == "license_name":
+            return self._hard_license_clause(fg, user_value)
+
+        exact = self._hard_exact_terms(fg, user_value)
+        if exact is not None:
+            field, terms = exact
+            if not terms:
+                return {"match_none": {}}
+            return {"bool": {
+                "should": [
+                    {"term": {field: {"value": term, "case_insensitive": True}}}
+                    for term in terms
+                ],
+                "minimum_should_match": 1,
+            }}
 
         value_queries: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
         self._add_value_candidates(
@@ -1637,7 +1876,6 @@ class ESQueryBuilderAdaptive:
         queries = value_queries.get(self._value_key(user_value), [])
 
         tag_prefix = {
-            "license_name": "license:",
             "datasets": "dataset:",
         }.get(fg.feature_key)
         tag_fields = [
@@ -1657,12 +1895,62 @@ class ESQueryBuilderAdaptive:
             )
         return _dis_max_once(queries) if queries else None
 
+    def _hard_license_clause(
+        self, fg: FeatureGroup, user_value: Any,
+    ) -> Dict[str, Any]:
+        value = str(user_value).strip().casefold().removeprefix("license:").strip()
+        primary, tags = self._license_fields(fg)
+        if value in _UNKNOWN_LICENSE_VALUES or not primary:
+            return {"match_none": {}}
+        exact_license = {"term": {primary: {"value": value, "case_insensitive": True}}}
+        if not tags:
+            return exact_license
+        exact_tag = {"term": {tags: {"value": f"license:{value}", "case_insensitive": True}}}
+        if self._group_moscow_semantics(fg)["kind"] == "hard_positive":
+            exact_tag = {"bool": {
+                "filter": [exact_tag],
+                "must_not": [{"exists": {"field": primary}}],
+            }}
+        return {"bool": {"should": [exact_license, exact_tag], "minimum_should_match": 1}}
+
+    @staticmethod
+    def _license_fields(fg: FeatureGroup) -> Tuple[Optional[str], Optional[str]]:
+        primary = next((f for f in fg.fields if f.split(".")[-1] == "license"), None)
+        tags = next((f for f in fg.fields if f.split(".")[-1] == "tags"), None)
+        return primary, tags
+
+    def _hard_license_evidence(
+        self, source: Dict[str, Any], fg: FeatureGroup, user_value: Any,
+    ) -> Tuple[bool, Optional[str]]:
+        value = str(user_value).strip().casefold().removeprefix("license:").strip()
+        primary, tags = self._license_fields(fg)
+        primary_values = _as_list(_get_by_dotted_path(source, primary)) if primary else []
+        tag_values = _as_list(_get_by_dotted_path(source, tags)) if tags else []
+        known_primary = [
+            item.casefold() for item in primary_values
+            if isinstance(item, str) and item.strip().casefold() not in _UNKNOWN_LICENSE_VALUES
+        ]
+        known_tags = [
+            item.casefold().removeprefix("license:") for item in tag_values
+            if isinstance(item, str) and item.casefold().startswith("license:")
+            and item.casefold().removeprefix("license:").strip() not in _UNKNOWN_LICENSE_VALUES
+        ]
+        # For inclusion, tags are a fallback only when the dedicated field is absent.
+        if any(item is not None for item in primary_values) and (
+            self._group_moscow_semantics(fg)["kind"] == "hard_positive"
+        ):
+            known_tags = []
+        evidence = known_primary + known_tags
+        return bool(evidence), value if value in evidence else None
+
     def _hard_constraint_query_clauses(
         self,
         groups: List[FeatureGroup],
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         filter_clauses: List[Dict[str, Any]] = []
         must_not_clauses: List[Dict[str, Any]] = []
+        required_licenses = set()
+        prohibited_licenses = set()
 
         for fg in groups:
             if not self._is_hard_group(fg):
@@ -1688,6 +1976,10 @@ class ESQueryBuilderAdaptive:
                 if not value_key or value_key in seen_values:
                     continue
                 seen_values.add(value_key)
+                if fg.feature_key == "license_name":
+                    licenses = (required_licenses if semantics["kind"] == "hard_positive"
+                                else prohibited_licenses)
+                    licenses.add(value_key)
                 clause = self._hard_value_clause(fg, user_value)
                 if clause is None:
                     continue
@@ -1696,6 +1988,10 @@ class ESQueryBuilderAdaptive:
                 else:
                     must_not_clauses.append(clause)
 
+        if required_licenses & prohibited_licenses:
+            raise HardRequirementConflict(
+                "A license is both required and excluded. Edit the conflicting license requirements and search again."
+            )
         return filter_clauses, must_not_clauses
 
     def summarize_moscow_requirements(
@@ -1862,23 +2158,50 @@ class ESQueryBuilderAdaptive:
             ):
                 continue
             if self._is_hard_group(fg):
-                evidence_present = self._group_has_indexed_evidence(
-                    sample_doc,
-                    fg,
-                )
                 values = list(fg.include)
                 if semantics["kind"] == "hard_negative":
                     values.extend(fg.exclude)
 
                 feature_matches: List[Dict[str, Any]] = []
                 for user_value in values:
-                    score, detail = self._best_match_for_value_detail(
-                        fg,
-                        sample_doc,
-                        user_value,
-                        max(1.0, float(fg.base_weight)),
-                    )
-                    matched = score > 0.0
+                    exact = self._hard_exact_terms(fg, user_value)
+                    fields = fg.fields
+                    if fg.feature_key == "license_name":
+                        evidence_present, matched_term = self._hard_license_evidence(
+                            sample_doc, fg, user_value,
+                        )
+                        matched = matched_term is not None
+                        detail = {
+                            "match_type": "canonical" if matched else "none",
+                            "matched_term": matched_term,
+                            "boost_factor": float(matched),
+                        }
+                    elif exact is None:
+                        evidence_present = self._group_has_indexed_evidence(sample_doc, fg)
+                        score, detail = self._best_match_for_value_detail(
+                            fg, sample_doc, user_value, max(1.0, float(fg.base_weight)),
+                        )
+                        matched = score > 0.0
+                    else:
+                        field, terms = exact
+                        fields = [field]
+                        indexed_values = _as_list(_get_by_dotted_path(sample_doc, field))
+                        evidence = [
+                            str(value).casefold()
+                            for value in indexed_values
+                            if value is not None and value != ""
+                        ]
+                        if fg.feature_key == "gated":
+                            evidence = [term for term in evidence
+                                        if term in {"false", "true", "manual", "auto"}]
+                        matched_term = next((term for term in evidence if term in terms), None)
+                        matched = matched_term is not None
+                        evidence_present = bool(evidence)
+                        detail = {
+                            "match_type": "canonical" if matched else "none",
+                            "matched_term": matched_term,
+                            "boost_factor": float(matched),
+                        }
                     if matched:
                         evidence_status = "matched"
                     elif evidence_present:
@@ -1916,8 +2239,12 @@ class ESQueryBuilderAdaptive:
                         "matched_term": detail.get("matched_term"),
                         "boost_factor": detail.get("boost_factor", 0.0),
                         "score": 0.0,
-                        "fields": list(fg.fields),
+                        "fields": list(fields),
                         "evidence_status": evidence_status,
+                        "constraint_status": (
+                            "unknown" if not evidence_present
+                            else ("supported" if passed else "contradicted")
+                        ),
                         "evidence_present": evidence_present,
                         "passed": passed,
                         "exclusion_reason": exclusion_reason,

@@ -53,9 +53,19 @@
                 <textarea
                     id="query"
                     name="query"
+                    aria-describedby="query-privacy"
                     required
                     placeholder="e.g. A recent, non-gated text-generation model with Apache-2.0 licensing and strong community adoption…"
                 >{{ query }}</textarea>
+
+                <p class="form-help" id="query-privacy">
+                    HugSelect sends your request text to Google Gemini to extract
+                    requirements and keeps the query in your session for results
+                    and comparison.
+                    {% if provider_text_logging %}
+                        This deployment also logs provider prompts and responses locally.
+                    {% endif %}
+                </p>
 
                 <fieldset class="requirement-builder">
                     <legend>
@@ -93,7 +103,11 @@
                         id="requirement-rows"
                         class="requirement-rows"
                         aria-live="polite"
-                    ></div>
+                    >
+                        {% for row in explicit_requirements %}
+                            {% include "recommender/_requirement_row.html" with requirement=row %}
+                        {% endfor %}
+                    </div>
 
                     <button
                         type="button"
@@ -102,49 +116,7 @@
                     >+ Add requirement</button>
 
                     <template id="requirement-row-template">
-                        <div class="requirement-row">
-                            <label>
-                                <span>Feature</span>
-                                <select name="requirement_feature">
-                                    <option value="">Select feature</option>
-                                    {% for group_label, feature_options in explicit_requirement_feature_groups %}
-                                        <optgroup label="{{ group_label }}">
-                                            {% for feature_key, feature_label in feature_options %}
-                                                <option value="{{ feature_key }}">
-                                                    {{ feature_label }}
-                                                </option>
-                                            {% endfor %}
-                                        </optgroup>
-                                    {% endfor %}
-                                </select>
-                            </label>
-
-                            <label>
-                                <span>Value</span>
-                                <input
-                                    type="text"
-                                    name="requirement_value"
-                                    placeholder="e.g. English"
-                                >
-                            </label>
-
-                            <label>
-                                <span>Priority</span>
-                                <select name="requirement_priority">
-                                    {% for priority, priority_label in explicit_requirement_priorities %}
-                                        <option value="{{ priority }}">
-                                            {{ priority_label }}
-                                        </option>
-                                    {% endfor %}
-                                </select>
-                            </label>
-
-                            <button
-                                type="button"
-                                class="remove-requirement"
-                                aria-label="Remove requirement"
-                            >Remove</button>
-                        </div>
+                        {% include "recommender/_requirement_row.html" with requirement=None %}
                     </template>
                 </fieldset>
 
@@ -168,7 +140,7 @@
                             type="radio"
                             name="search_scope"
                             value="all"
-                            checked
+                            {% if search_scope != "family" %}checked{% endif %}
                         >
                         All models
                     </label>
@@ -178,6 +150,7 @@
                             type="radio"
                             name="search_scope"
                             value="family"
+                            {% if search_scope == "family" %}checked{% endif %}
                         >
                         Base-model family
                     </label>
@@ -189,12 +162,11 @@
                     <select
                         id="base-model-family"
                         name="base_model_family"
-                        disabled
+                        {% if search_scope != "family" %}disabled{% endif %}
                     >
-                        <option value="llama">Llama</option>
-                        <option value="mistral">Mistral</option>
-                        <option value="qwen">Qwen</option>
-                        <option value="gemma">Gemma</option>
+                        {% for family_key, family_label in base_model_family_options %}
+                            <option value="{{ family_key }}"{% if family_key == base_model_family %} selected{% endif %}>{{ family_label }}</option>
+                        {% endfor %}
                     </select>
                 </div>
 
@@ -251,7 +223,9 @@
                 }
             });
 
-            addRequirementRow();
+            if (!requirementRows.children.length) {
+                addRequirementRow();
+            }
         }
 
         if (familySelect && searchScopeInputs.length) {

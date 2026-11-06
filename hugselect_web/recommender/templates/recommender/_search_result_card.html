@@ -139,6 +139,9 @@
         </span>
 
         {% if search_mode == "feature-based" %}
+            {% if result.has_unknown_hard_evidence %}
+                <span class="pill">Unknown constraint evidence</span>
+            {% endif %}
             <span class="pill pill--score metadata-tooltip">
                 <span>
                     Feature match:

@@ -1,6 +1,6 @@
 
 import json
-from E_utils import parse_llm_json_flex  # adjust import
+from E_utils import parse_llm_json_object
 from EA_Features import QualityFeatures
 from EB_LLM_Client import LLMClient, LLMResponse, LoggingLLMClient
 from EA_Features import (CategoricalFeature, NumericFeature, BoolFeature, RecencyFeature)
@@ -78,14 +78,7 @@ class QualityFeaturesExtractor:
         llm_result = self.llm.generate(prompt)
         raw_text = get_llm_text(llm_result)
 
-        # 🔹 Use the flexible parser instead of raw json.loads
-        try:
-            data = parse_llm_json_flex(raw_text)
-        except ValueError as e:
-            print("---- RAW LLM OUTPUT ----")
-            print(raw_text)
-            print("------------------------")
-            raise ValueError(f"Couldn't parse JSON: {data}")
+        data = parse_llm_json_object(raw_text)
 
         return QualityFeatures(
             Functional_Suitability=data.get("Functional_Suitability"),

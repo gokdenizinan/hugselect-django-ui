@@ -30,6 +30,11 @@ _GLOBAL_MODELS: Dict[str, SentenceTransformer] = {}
 _GLOBAL_CANDIDATES: Dict[Tuple[str, ...], List[str]] = {}
 _GLOBAL_EMBEDDINGS: Dict[Tuple[str, Tuple[str, ...]], np.ndarray] = {}
 
+# The release supports both model identifier fields without shipping
+# an embedding catalogue for either. Literal and grammatical matches
+# are still available when these optional catalogues are absent.
+OPTIONAL_ALIAS_CANDIDATE_FIELDS = {"modelID", "model_id"}
+
 
 def get_model(model_name: str) -> SentenceTransformer:
     model = _GLOBAL_MODELS.get(model_name)
@@ -223,13 +228,17 @@ class EmbeddingSynonymProvider:
         normalized_features = tuple(sorted(features))
         self.features = list(normalized_features)
         self.min_similarity = min_similarity
-        self.model = get_model(model_name)
 
         candidate_key = normalized_features
         if candidate_key not in _GLOBAL_CANDIDATES:
             _GLOBAL_CANDIDATES[candidate_key] = self._get_candidates(self.features)
         self.candidates = _GLOBAL_CANDIDATES[candidate_key]
+        self.model = None
+        self.candidate_embeddings = None
+        if not self.candidates:
+            return
 
+        self.model = get_model(model_name)
         embedding_key = (model_name, normalized_features)
         if embedding_key not in _GLOBAL_EMBEDDINGS:
             _GLOBAL_EMBEDDINGS[embedding_key] = self.model.encode(
@@ -247,12 +256,16 @@ class EmbeddingSynonymProvider:
                 / "alias_candidates"
                 / f"{fe}.json"
             )
-            with open(candidate_path, "r", encoding="utf-8") as f:
-                candidates.extend(json.load(f))
+            try:
+                with candidate_path.open(encoding="utf-8") as f:
+                    candidates.extend(json.load(f))
+            except FileNotFoundError:
+                if fe not in OPTIONAL_ALIAS_CANDIDATE_FIELDS:
+                    raise
         return candidates
 
     def __call__(self, value: str) -> List[SynonymAlias]:
-        if not value.strip():
+        if self.model is None or not value.strip():
             return []
 
         q = self.model.encode(value, normalize_embeddings=True)

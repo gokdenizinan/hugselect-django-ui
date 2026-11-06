@@ -17,10 +17,13 @@ from .services import (
     EXPLICIT_REQUIREMENT_FEATURE_LABELS,
     EXPLICIT_REQUIREMENT_PRIORITIES,
     GeminiQuotaExhaustedError,
+    base_model_family_label,
+    base_model_family_options,
     build_model_graph,
     get_model_by_id,
     normalize_base_model_family,
     parse_explicit_requirements,
+    provider_text_logging_enabled,
     search_models_basic,
     search_models_feature_based,
     select_available_results,
@@ -31,6 +34,7 @@ from .decision_stress import (
     summarize_decision_stress_test,
 )
 from .reporting import generate_analysis_report
+from EE_Query_Builder_Clean_modified_v3_dedupfix import HardRequirementConflict
 
 logger = logging.getLogger(__name__)
 
@@ -273,36 +277,45 @@ def search_view(request):
                 )
                 openai_fallback_required = True
 
-            except Exception:
-                logger.exception(
-                    "Feature-based search failed; trying basic fallback."
+            except HardRequirementConflict as exc:
+                error = str(exc)
+
+            except Exception as exc:
+                logger.warning(
+                    "Feature-based search failed (%s).",
+                    type(exc).__name__,
                 )
 
-                try:
-                    candidate_results = search_models_basic(
-                        query,
-                        limit=AVAILABILITY_CANDIDATE_LIMIT,
-                        base_model_family=base_model_family,
-                    )
-                    search_mode = "basic-fallback"
-                    warning = (
-                        "Advanced recommendation is temporarily unavailable. "
-                        "Showing basic search results instead."
-                    )
-                    if explicit_requirements:
-                        warning += (
-                            " Explicit MoSCoW priorities are not applied "
-                            "by the basic fallback."
-                        )
-
-                except Exception:
-                    logger.exception(
-                        "Basic fallback search also failed."
-                    )
+                if any(
+                    item["priority"] in {"must", "wont"} for item in explicit_requirements
+                ):
                     error = (
-                        "Model search is temporarily unavailable. "
-                        "Please check that Elasticsearch is running and try again."
+                        "Structured search is temporarily unavailable. "
+                        "Try again to apply your required or excluded criteria."
                     )
+                else:
+                    try:
+                        candidate_results = search_models_basic(
+                            query,
+                            limit=AVAILABILITY_CANDIDATE_LIMIT,
+                            base_model_family=base_model_family,
+                        )
+                        search_mode = "basic-fallback"
+                        warning = (
+                            "Advanced recommendation is temporarily unavailable. "
+                            "Showing basic search results instead."
+                        )
+                        if explicit_requirements:
+                            warning += (
+                                " Explicit MoSCoW priorities are not applied "
+                                "by the basic fallback."
+                            )
+                    except Exception as fallback_error:
+                        logger.warning("Basic fallback search also failed (%s).", type(fallback_error).__name__)
+                        error = (
+                            "Model search is temporarily unavailable. "
+                            "Please check that Elasticsearch is running and try again."
+                        )
 
             if search_mode and error is None and candidate_results:
                 results, availability_summary = select_available_results(
@@ -369,6 +382,16 @@ def search_view(request):
         }
 
         return redirect("search_results")
+
+    if request.GET.get("revise") == "1":
+        previous = request.session.get("hugselect_search_results", {})
+        query = previous.get("query", "")
+        explicit_requirements = previous.get("explicit_requirements", [])
+        if previous.get("search_scope") == "family":
+            base_model_family = normalize_base_model_family(previous.get("base_model_family"))
+            if base_model_family is not None:
+                search_scope = "family"
+
     grouped_results = group_search_results_by_base_model(
         results
     )
@@ -382,6 +405,11 @@ def search_view(request):
             "warning": warning,
             "error": error,
             "search_mode": search_mode,
+            "search_scope": search_scope,
+            "base_model_family": base_model_family,
+            "base_model_family_options": base_model_family_options(),
+            "provider_text_logging": provider_text_logging_enabled(),
+            "explicit_requirements": explicit_requirements,
             "explicit_requirement_feature_groups": (
                 EXPLICIT_REQUIREMENT_FEATURE_GROUPS
             ),
@@ -438,6 +466,7 @@ def search_results_view(request):
             ),
             "search_scope": search_scope,
             "base_model_family": base_model_family,
+            "base_model_family_label": base_model_family_label(base_model_family),
             "availability_summary": search_state.get(
                 "availability_summary"
             ),
@@ -502,6 +531,13 @@ def continue_search_with_openai_view(request):
     )
     if search_state.get("search_scope") != "family":
         base_model_family = None
+    elif base_model_family is None:
+        search_state.update({
+            "openai_fallback_required": False,
+            "error": "The selected family is no longer configured. Start a new search.",
+        })
+        request.session["hugselect_search_results"] = search_state
+        return redirect("search_results")
     explicit_requirements = search_state.get(
         "explicit_requirements",
         [],
@@ -540,6 +576,14 @@ def continue_search_with_openai_view(request):
                     f"Only {len(results)} {model_label} could be verified "
                     "as currently available."
                 )
+    except HardRequirementConflict as exc:
+        search_state.update({
+            "error": str(exc),
+            "openai_fallback_required": False,
+            "openai_fallback_error": None,
+        })
+        request.session["hugselect_search_results"] = search_state
+        return redirect("search_results")
     except Exception as exc:
         logger.warning(
             "OpenAI continuation search failed (%s).",

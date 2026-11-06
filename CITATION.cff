@@ -2,11 +2,11 @@ cff-version: 1.2.0
 message: "If you use HugSelect, please cite this software and the accompanying SoftwareX article."
 title: "HugSelect: An Evidence-Driven Multi-Criteria Decision-Support Tool for Hugging Face Model Selection"
 type: software
-version: 1.0.0
-date-released: 2026-08-17
+version: 1.0.2-rc.1
+date-released: 2026-11-06
 license: MIT
 repository-code: "https://github.com/gokdenizinan/hugselect-django-ui"
-url: "https://github.com/gokdenizinan/hugselect-django-ui/releases/tag/v1.0.0"
+url: "https://github.com/gokdenizinan/hugselect-django-ui/releases/tag/v1.0.2-rc.1"
 authors:
   - family-names: İnan
     given-names: Gökdeniz

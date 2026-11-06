@@ -2,7 +2,7 @@ from dataclasses import dataclass, field
 from typing import List, Dict, Optional, Literal
 from EB_LLM_Client import LLMClient, LLMResponse, LoggingLLMClient
 import json
-from E_utils import parse_llm_json_flex  # adjust import
+from E_utils import parse_llm_json_object
 from EA_Features import (PreferenceFeatures, CategoricalFeature, NumericFeature, BoolFeature, RecencyFeature)
 from EA_Features import (get_llm_text, to_categorical_feat, to_numeric_feat, to_bool_feat, to_recency_feat)
 
@@ -68,6 +68,12 @@ RecencyFeature:
 INTERPRETATION RULES:
 
 - Only encode preferences explicitly stated or very strongly implied.
+- If the user says a field is unspecified, open, or should not affect search,
+  leave that field null. A mention alone does not specify a preference.
+- Apply each priority only to the value it modifies. A hard requirement in one
+  clause does not make a preference in another clause mandatory.
+- Keep both inclusion and exclusion when the request declares both for the
+  same license. Preserve the conflict for clarification.
 - If there is no information for a top-level field, set it to null.
 - For CategoricalFeature, include and exclude must always be present as lists.
 - Use JSON booleans true/false and JSON null.
@@ -176,14 +182,7 @@ Example output format (structure only):
         llm_result = self.llm.generate(prompt)
         raw_text = get_llm_text(llm_result)
 
-        # 🔹 Use the flexible parser instead of raw json.loads
-        try:
-            data = parse_llm_json_flex(raw_text)
-        except ValueError as e:
-            print("---- RAW LLM OUTPUT ----")
-            print(raw_text)
-            print("------------------------")
-            raise ValueError(f"Couldn't parse JSON: {data}")
+        data = parse_llm_json_object(raw_text)
 
 
         

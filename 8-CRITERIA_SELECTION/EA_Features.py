@@ -120,14 +120,14 @@ class PreferenceFeatures:
 
 @dataclass
 class QualityFeatures:
-    Functional_Suitability: Optional[int]
-    Compatibility: Optional[int]
-    Performance_Efficiency: Optional[int]
-    Reliability: Optional[int]
-    Interaction_Capability: Optional[int]
-    Security: Optional[int]
-    Maintainability: Optional[int]
-    Flexibility: Optional[int]
+    Functional_Suitability: Optional[int] = None
+    Compatibility: Optional[int] = None
+    Performance_Efficiency: Optional[int] = None
+    Reliability: Optional[int] = None
+    Interaction_Capability: Optional[int] = None
+    Security: Optional[int] = None
+    Maintainability: Optional[int] = None
+    Flexibility: Optional[int] = None
 
 # === OTHER OBJECTS ===
 
